@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error": "Use `snyk auth` to authenticate.",
+  "path": "/builds/tarunbhagi-group/BANKING-devsecops_major/backend"
+}

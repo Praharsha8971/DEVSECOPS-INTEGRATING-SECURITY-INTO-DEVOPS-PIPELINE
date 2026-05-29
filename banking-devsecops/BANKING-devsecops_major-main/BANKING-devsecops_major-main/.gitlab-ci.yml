@@ -1,0 +1,275 @@
+stages:
+  - sync
+  - install
+  - test
+  - build
+  - security
+  - dast
+  - publish
+  - deploy
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  COMPOSE_PROFILES: ci
+  COMPOSE_PROJECT_NAME: "ciapp"
+  ZAP_TARGET: "http://api:3000/api/health"
+  IMAGE_TAG: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
+
+# -----------------------------------------------------------------
+# SYNC GITHUB → GITLAB (one-time pull)
+# ------------------------------------------------------------------
+sync_github:
+  stage: sync
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache git openssh
+    - git config --global user.email "ci-bot@gitlab.com"
+    - git config --global user.name "GitLab CI Mirror Bot"
+  script:
+    - mkdir -p /tmp/github-mirror
+    - cd /tmp/github-mirror
+    - GIT_SSH_COMMAND='ssh -i $GITHUB_SSH_KEY -o IdentitiesOnly=yes' \
+      git clone --mirror git@github.com:TARUN-S-BHAGI/BANKING-devsecops_major.git
+    - cd BANKING-devsecops_major.git
+    - git remote set-url --push origin git@gitlab.com:tarunbhagi-group/BANKING-devsecops_major.git
+    - git push --mirror origin
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"'
+  variables:
+    GITHUB_SSH_KEY: $GITHUB_SSH_KEY
+
+# ------------------------------------------------------------------
+# INSTALL & TEST (Node)
+# ------------------------------------------------------------------
+.install_image: &install_image
+  image: node:20
+
+install:
+  stage: install
+  <<: *install_image
+  script:
+    - cd backend && npm ci
+    - cd ../frontend && npm ci
+  artifacts:
+    paths:
+      - backend/node_modules/
+      - frontend/node_modules/
+    expire_in: never
+
+test:
+  stage: test
+  <<: *install_image
+  script:
+    - cd backend && npm test || true
+  artifacts:
+    when: always
+    paths:
+      - backend/reports/
+    expire_in: never
+
+# -------------------------------------------------------------------
+# BUILD IMAGES (Docker-in-Docker)
+# -------------------------------------------------------------------
+# build_images:
+#   stage: build
+#   image: docker:25.0.3
+#   services:
+#     - name: docker:25.0.3-dind
+#       alias: docker
+#   variables:
+#     DOCKER_HOST: tcp://docker:2375
+#     DOCKER_TLS_CERTDIR: ""
+#   script:
+#     - docker info
+#     - docker build -t $CI_REGISTRY_IMAGE/backend:${CI_COMMIT_SHORT_SHA} backend
+#     - docker build -t $CI_REGISTRY_IMAGE/frontend:${CI_COMMIT_SHORT_SHA} frontend
+#     - docker save $CI_REGISTRY_IMAGE/backend:${CI_COMMIT_SHORT_SHA} -o backend-image.tar
+#     - docker save $CI_REGISTRY_IMAGE/frontend:${CI_COMMIT_SHORT_SHA} -o frontend-image.tar
+#   artifacts:
+#     paths:
+#       - backend-image.tar
+#       - frontend-image.tar
+build_images:
+  stage: build
+  image: docker:25.0.3
+  services:
+    - name: docker:25.0.3-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    DOCKER_BUILDKIT: 1 # Add this for better caching control
+  script:
+    - docker info
+    - docker build --no-cache -t $CI_REGISTRY_IMAGE/backend:${CI_COMMIT_SHORT_SHA} backend
+    - docker build --no-cache -t $CI_REGISTRY_IMAGE/frontend:${CI_COMMIT_SHORT_SHA} frontend
+    - docker save $CI_REGISTRY_IMAGE/backend:${CI_COMMIT_SHORT_SHA} -o backend-image.tar
+    - docker save $CI_REGISTRY_IMAGE/frontend:${CI_COMMIT_SHORT_SHA} -o frontend-image.tar
+  artifacts:
+    paths:
+      - backend-image.tar
+      - frontend-image.tar
+    expire_in: never
+
+
+# snyk_scan:
+#   stage: security
+#   image: node:20  # Use the same Node.js version as your project
+#   variables:
+#     SNYK_TOKEN: $SNYK_TOKEN
+#   needs: ["install"]
+#   before_script:
+#     - npm install -g snyk  # Install Snyk CLI in the Node container
+#     - snyk auth $SNYK_TOKEN  # Authenticate with Snyk
+#   script:
+#     - cd backend
+#     - snyk test --json --severity-threshold=high > ../snyk_report.json || true
+#     - snyk monitor || true
+#   artifacts:
+#     when: always
+#     paths:
+#       - snyk_report.json
+#     expire_in: never
+#   rules:
+#     - if: "$SNYK_TOKEN != null"
+
+snyk_scan:
+  stage: security
+  image: node:20
+  variables:
+    SNYK_TOKEN: $SNYK_TOKEN
+  needs: ["install"]
+  before_script:
+    - npm install -g snyk
+  script:
+    - cd backend
+    - snyk test --json --severity-threshold=high > ../snyk_report.json || true
+    - snyk monitor || true
+  artifacts:
+    when: always
+    paths:
+      - snyk_report.json
+    expire_in: never
+  rules:
+    - if: "$SNYK_TOKEN != null"
+
+
+
+# -------------------------------------------------------------------
+# SECURITY: Trivy
+# -------------------------------------------------------------------
+trivy_scan:
+  stage: security
+  image: 
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  needs: ["build_images"]
+  script:
+    - mkdir -p reports
+    - echo "Scanning backend image..."
+    - trivy image --input backend-image.tar --format json --output trivy_backend.json --severity HIGH,CRITICAL || true
+    - trivy image --input backend-image.tar --format template --template "@contrib/html.tpl" --output reports/trivy_backend.html || true
+    - echo "Scanning frontend image..."
+    - trivy image --input frontend-image.tar --format json --output trivy_frontend.json --severity HIGH,CRITICAL || true
+    - trivy image --input frontend-image.tar --format template --template "@contrib/html.tpl" --output reports/trivy_frontend.html || true
+  artifacts:
+    when: always
+    paths:
+      - trivy_backend.json
+      - trivy_frontend.json
+      - reports/
+    expire_in: never
+
+# -------------------------------------------------------------------
+# DAST: OWASP ZAP (manual scan)
+# -------------------------------------------------------------------
+dast_zap:
+  stage: dast
+  image: docker:25.0.3
+  services:
+    - name: docker:25.0.3-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - mkdir -p $CI_PROJECT_DIR/.zap
+    - docker compose -f docker-compose.yml --profile ci up -d
+    - sleep 10  # Give containers time to start
+    # Check if API container is running and healthy
+    - docker ps
+    - docker logs api || true
+    # Wait for API using docker exec
+    - |
+      echo "Waiting for API to be ready..."
+      timeout=120
+      elapsed=0
+      while [ $elapsed -lt $timeout ]; do
+        if docker exec api wget -q -O- http://localhost:3000/api/health > /dev/null 2>&1; then
+          echo "✓ API is ready!"
+          break
+        fi
+        echo "Waiting... ${elapsed}s/${timeout}s"
+        sleep 2
+        elapsed=$((elapsed + 2))
+      done
+      if [ $elapsed -ge $timeout ]; then
+        echo "✗ Timeout waiting for API"
+        docker logs api
+        exit 1
+      fi
+    - docker run --network ${COMPOSE_PROJECT_NAME}_default -v "$CI_PROJECT_DIR/.zap:/zap/wrk" \
+      owasp/zap2docker-stable zap-baseline.py -t "${ZAP_TARGET}" -r zap-baseline.html -J zap.json || true
+    - mkdir -p reports
+    - mv $CI_PROJECT_DIR/.zap/zap-baseline.html reports/ || true
+    - mv $CI_PROJECT_DIR/.zap/zap.json reports/ || true
+  artifacts:
+    when: always
+    paths:
+      - reports/zap-baseline.html
+      - reports/zap.json
+    expire_in: never
+  after_script:
+    - docker compose -f docker-compose.yml --profile ci down -v || true
+
+# -------------------------------------------------------------------
+# PUBLISH to Docker Hub
+# -------------------------------------------------------------------
+publish_dockerhub:
+  stage: publish
+  image: docker:25.0.3
+  services:
+    - name: docker:25.0.3-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  needs: ["build_images"]
+  script:
+    - echo "$DOCKER_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+    - docker load -i backend-image.tar
+    - docker load -i frontend-image.tar
+    - docker tag $CI_REGISTRY_IMAGE/backend:${CI_COMMIT_SHORT_SHA} ${DOCKERHUB_USERNAME}/banking-backend:${CI_COMMIT_SHORT_SHA}
+    - docker tag $CI_REGISTRY_IMAGE/frontend:${CI_COMMIT_SHORT_SHA} ${DOCKERHUB_USERNAME}/banking-frontend:${CI_COMMIT_SHORT_SHA}
+    - docker push ${DOCKERHUB_USERNAME}/banking-backend:${CI_COMMIT_SHORT_SHA} || true
+    - docker push ${DOCKERHUB_USERNAME}/banking-frontend:${CI_COMMIT_SHORT_SHA} || true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# -------------------------------------------------------------------
+# DEPLOY via Docker Compose
+# ------------------------------------------------------------------
+deploy_compose:
+  stage: deploy
+  image: docker:25.0.3
+  services:
+    - name: docker:25.0.3-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - docker compose up -d
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
